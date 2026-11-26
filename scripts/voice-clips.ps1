@@ -1,7 +1,7 @@
 # Speaks the 30 labeled messages with the Windows pt-BR voice ("Maria") and
 # saves them as 16 kHz mono WAV in eval/audio/synthetic/. Windows only.
 # A synthetic voice is the easy case for speech-to-text: real recordings,
-# with noise and accents, go in eval/audio/real/ (see docs/VOICE-EVAL.md).
+# with noise and accents, go in eval/audio/real/<case id>.<ext> (see the README).
 #   powershell -File scripts/voice-clips.ps1
 Add-Type -AssemblyName System.Speech
 $root = Split-Path -Parent $PSScriptRoot

@@ -1,115 +1,85 @@
-# Support triage workflow
+# Voice support agent
 
-Customer messages arrive by Telegram or a web form, a model labels them, and code decides what happens: answer on its own, open a Trello card for the team, or alert someone right away. When a service fails, the message waits and tries again, and what cannot be fixed by waiting goes to a failure queue for a person.
+**A customer sends a voice note, the store answers in text and in voice.** Whisper transcribes it (Gemini takes over if Whisper fails), a model labels it, and code decides what happens: answer on its own, open a Trello card for the team, or alert someone right away. The answer goes back as text and, for voice notes, as speech from ElevenLabs. The customer's recording is deleted as soon as it becomes text.
 
-Project 9 of a 12-project AI engineering track focused on front-end. Built twice: in TypeScript, live and tested, and as an [n8n workflow](n8n/), to compare the two. The interface is in Portuguese. The store is fictional.
+Built on the [support triage workflow](https://github.com/Flaviohorbach/support-triage-workflow) (project 9 of a 12-project AI engineering track), whose queue, retries and failure queue it keeps. The interface is in Portuguese. The store is fictional.
 
-**[Live demo](https://support-triage-workflow.vercel.app)** · Telegram bot: [@TriagemLojaDemo_bot](https://t.me/TriagemLojaDemo_bot)
+**[Live demo](PRODUCTION_URL)** · Telegram bot: [@BOT_USERNAME](https://t.me/BOT_USERNAME)
 
-## How a message flows
+## How a voice note flows
 
 ```mermaid
 flowchart LR
-  A[Telegram or form] --> B[(Queue in Postgres)]
-  B --> C[Model labels it]
-  C -->|quota out or model down| K[Keywords label it]
+  T[Telegram voice note<br/>or panel microphone] --> Q[(Queue in Postgres)]
+  Q --> W[Whisper on Groq]
+  W -->|fails| G[Gemini]
+  W --> X[Transcript · recording deleted]
+  G --> X
+  X --> C[Model labels it]
   C --> D{Rules in code}
-  K --> D
-  D -->|question with a ready answer| E[Reply]
-  D -->|everything else| F[Reply + Trello card]
-  D -->|urgent| G[Reply + card on top + Telegram alert]
-  F -.->|service down| R[Retry in 30 s, 2 min, 10 min]
-  F -.->|bad token, or 4 tries| X[Failure queue]
-  X -->|a person fixes it| B
+  D --> R[Text reply]
+  R --> V[Same reply, spoken<br/>ElevenLabs]
+  D --> K[Trello card · urgent alert]
 ```
 
-## The model labels, code decides
-
-The model returns one thing per message: a category, an urgency flag and, for questions, which ready answer fits. That is one model call per message. Everything after it is code:
-
-- **Only a question with a ready answer is answered automatically.** Every other message reaches a person.
-- **No generated sentence reaches the customer.** Replies are templates or answers written by people, so there is nothing for a model to invent.
-- **Some words always make a message urgent,** such as "Procon", "advogado" or "fraude", whatever the model said. Missing an urgent case costs more than a false alarm.
+- **The webhook stores, the worker works.** Telegram only waits a few seconds for a 200, so the webhook saves the voice note's `file_id` and answers; downloading and transcribing happen in the queue.
+- **After transcription, a voice note is a text message.** The same labels, rules and retries apply. A retry never downloads or transcribes again: each finished step is recorded.
+- **The voice is optional.** The text reply is sent first. If ElevenLabs fails or the daily limit is reached, the step is recorded as skipped and the message still finishes: the customer already has the answer.
+- **No generated sentence is spoken.** Replies are templates, so the voice can only say what the store wrote. Protocol codes are spelled out ("3 F 9 A…"), since a voice model reads "3F9A" as a number.
+- **No speech, no guess.** An empty transcript gets a request to repeat, without calling the model.
 
 ## Does it work?
 
-30 messages labeled before the first run ([cases](eval/cases.json), [results](eval/results.json)), including sarcasm, typos, two subjects in one message and three prompt injections:
+The 30 labeled messages from project 9, read aloud ([script](scripts/voice-clips.ps1), [results](eval/voice-results.synthetic.json)). Each transcript is scored by **word error rate** against the written message, and by whether the triage ends the same as for the written text.
 
-| | Model | Keywords only |
+| Transcriber | Word error rate | Exact transcripts | Same triage | Median time |
+| --- | --- | --- | --- | --- |
+| Gemini | 3.3% | 22 of 30 | **30 of 30** | 3.1 s |
+| Whisper (Groq) | WHISPER_RESULT | | | |
+
+**What the numbers hide:**
+
+- **Most "errors" are spoken forms.** "pra" came back as "para" and "5" as "cinco"; the message written with typos came back as it was spoken. The metric counts them, the triage does not care, and they stay in the score rather than being normalized away.
+- **A synthetic voice is the easy case.** These clips are a clean Windows voice, with no noise or accent. Real recordings go in `eval/audio/real/` and are scored the same way (`npm run eval:voice -- --set=real`).
+- **One clip failed** on the first run because Gemini was overloaded; the run is resumable and the retry passed. In the app, the same failure becomes a queue retry.
+
+## Privacy and security
+
+- **A voice is personal data (LGPD).** Telegram recordings are never stored; panel recordings are kept only until transcribed. Transcripts follow the project's 7-day retention.
+- **Spoken prompt injection is still prompt injection.** The transcriber is told to transcribe, not obey; the classifier that reads the transcript only returns a label; and every reply is a template.
+- **Keys stay on the server,** the webhook checks Telegram's secret token in constant time, and voice notes over 60 s are refused before download.
+
+## Free tier, on purpose
+
+| Service | Free plan | How it is protected |
 | --- | --- | --- |
-| Routed correctly | **30 of 30** | 23 of 30 |
-| Category right | 30 of 30 | 20 of 30 |
-| Urgent cases caught | 7 of 7 | 5 of 7 |
-| Ready answer sent to someone with a real problem | 0 | 3 |
-| Cost and latency | 1 call, median 1.1 s | free, instant |
-
-**What the score hides:**
-
-- **The rule in code did real work.** The model attached a ready answer to 7 messages that were not questions, such as "cadê meu pedido???", which it tagged with the tracking answer. The routing rule ignores that field unless the message is a question, so all 7 reached a person. Had the model decided, 7 customers with a problem would have received a canned reply.
-- **The tail is slow.** The median was 1.1 s, but 1 call in 10 took over 17 s: the cheapest model sometimes never answers, and the fallback waits 15 s before moving to the next. The customer is not waiting on screen, because replies come from the queue, but a chat would feel it.
-- **30 cases is small,** and the person who wrote the prompt also wrote the cases. The keyword rules were written before the cases and were not tuned to them afterwards.
-
-## Built for failure
-
-- **Answer fast, work later.** Telegram resends a message if it does not get a reply in time, so the webhook only stores it and answers. A unique `update_id` makes a resend harmless.
-- **A retry redoes only what failed.** Each finished step is recorded. If the Trello card fails, the retry does not answer the customer again or call the model again.
-- **Transient and permanent failures differ.** A timeout or a 503 waits 30 s, 2 min, then 10 min. A rejected token goes straight to the failure queue, because retrying cannot fix it.
-- **No duplicate cards.** Trello has no idempotency key, so before creating a card the code looks for one carrying the message's marker.
-- **Crashes are recovered.** A message taken by a run that died is picked up again once its lock expires. `FOR UPDATE SKIP LOCKED` keeps two runs from taking the same one.
-- **Degrade instead of stopping.** If the model fails or the daily quota is used up, keywords label the message. The triage gets worse, measurably, but the customer still gets an answer.
-
-## Code or n8n?
-
-The same triage runs as an [n8n workflow](n8n/support-triage.json), calling the app for the classification, so both versions follow the same rules. Both were run locally. In this setup:
-
-| | TypeScript (this app) | n8n |
-| --- | --- | --- |
-| Waits between retries | 30 s, 2 min, 10 min | at most 5 tries, at most 5 s apart, inside one run (limits in n8n's source) |
-| A rejected token (401) | straight to the failure queue | retried 5 times like any error |
-| When Trello fails, the customer | was already answered | waited 33 s and got an HTTP 500 |
-| Failed messages | kept in a queue a person can send back | an error workflow alerts the team |
-| Tests | 29, offline, in CI | none: checked by running it |
-| Runs on | Vercel's free plan | your machine, or a paid or self-hosted server |
-
-**Where n8n wins:** someone who does not code can read and change the flow, credentials live in one place, there are hundreds of ready integrations, and every run shows each node's input and output. The n8n version could do more of what the app does, with code nodes and a database, but then the logic lives in code anyway, without tests or readable diffs. For a workflow that a team changes often and that tolerates simple retries, n8n is the faster choice. For one that must not answer twice or lose a message, code was easier to make correct and to prove.
-
-## Decisions
-
-- **A workflow, not an agent.** The steps are known in advance, so a fixed order is cheaper, predictable and testable. The model is used for the one thing rules do badly: reading what the customer meant.
-- **Postgres as the queue.** A table with a status, attempts and a next-attempt time is enough at this volume, and it is the same database that stores the steps.
-- **No always-on worker.** Vercel's free plan has none, so the queue moves after each new message, while the panel is open and every 10 minutes from a GitHub Actions schedule. Production would use a real worker or a queue service.
-- **Channels are optional.** Without Telegram or Trello keys, replies, cards and alerts are simulated and recorded, so the project runs with only a Gemini key.
-
-## Limits
-
-- **At least once on Telegram.** If the process dies between sending a reply and recording it, the customer may get it twice. Trello is protected; Telegram has no way to check.
-- **The panel is public.** Anyone with the link sees the messages, which are deleted after 7 days. Production would need login.
-- **Limits per IP are kept in memory,** per server instance. The daily caps are in the database.
-- **Scheduled runs can be late.** GitHub may delay or skip scheduled workflows, and disables them after 60 days without activity in the repository.
+| Whisper on Groq | rate-limited, no card | Gemini as backup |
+| ElevenLabs | 10,000 characters a month | `DAILY_VOICE_LIMIT` (20 spoken replies a day); the Flash model costs half |
+| Gemini | per-model daily quota | model fallback chain; keywords when it runs out |
 
 ## Run it
 
-Requires Node 22 or later and a free [Gemini API key](https://aistudio.google.com/apikey). No database setup is needed locally.
+Requires Node 22 or later and a free [Gemini API key](https://aistudio.google.com/apikey). Groq and ElevenLabs keys are optional.
 
 ```bash
 npm install
-cp .env.example .env.local   # add GEMINI_API_KEY
-npm run dev
+cp .env.example .env.local   # GEMINI_API_KEY, and optionally GROQ_API_KEY and ELEVENLABS_API_KEY
+npm run dev                  # the panel has a microphone button
 ```
 
 ```bash
-npm test                    # offline: fake model and channels, the real queue on an in-memory Postgres
-npm run eval -- --keywords  # scores keywords and saved model runs, no quota
-npm run eval                # real model on 30 messages, spends quota
+npm test                     # 45 tests, offline: fake transcriber, voice and channels
+npm run eval:voice           # speech-to-text on the 30 clips, every transcriber with a key
+npm run eval:clips           # regenerate the clips (Windows)
 ```
 
-To use real channels, add a Telegram bot from [@BotFather](https://t.me/BotFather) and a Trello API key and token to `.env.local`, then:
+For Telegram, Trello and the n8n version, see [project 9](https://github.com/Flaviohorbach/support-triage-workflow#run-it): the setup is the same.
 
-```bash
-npm run setup:trello -- lists                            # pick TRELLO_LIST_ID
-npm run setup:telegram -- chats                          # pick TELEGRAM_OPS_CHAT_ID
-npm run setup:telegram -- webhook https://your-site.app  # after deploying
-```
+## Limits
+
+- **Browsers record WebM,** which Whisper accepts and Gemini may not. When Whisper is down, a panel recording can fail where a Telegram note (OGG) would not.
+- **At least once on Telegram,** as in project 9: if the process dies between sending and recording, the customer may get a reply twice.
+- **The panel is public** and plays the spoken replies; recordings are never served.
 
 ## Built with AI
 
