@@ -7,8 +7,8 @@ const display = Outfit({ variable: "--font-display", subsets: ["latin"], weight:
 const mono = JetBrains_Mono({ variable: "--font-mono", subsets: ["latin"], weight: ["400", "500"] });
 
 export const metadata: Metadata = {
-  title: "Triagem de atendimento",
-  description: "Mensagens de clientes classificadas por IA e encaminhadas por código, com fila, novas tentativas e fila de falhas.",
+  title: "Atendimento por voz",
+  description: "Áudios de clientes transcritos pelo Whisper, classificados por IA, encaminhados por código e respondidos em texto e em voz.",
 };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {

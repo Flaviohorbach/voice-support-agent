@@ -6,6 +6,8 @@ import { SCENARIOS } from "@/lib/scenarios";
 import { VoiceRecorder } from "./voice-recorder";
 
 interface Channels {
+  whisper: boolean;
+  voice: boolean;
   telegramBot: string | null;
   telegram: boolean;
   trello: boolean;
@@ -217,6 +219,8 @@ export function TriageDesk({ channels }: { channels: Channels }) {
             <Pill ok={channels.telegram}>Telegram {channels.telegram ? "real" : "simulado"}</Pill>
             <Pill ok={channels.trello}>Trello {channels.trello ? "real" : "simulado"}</Pill>
             <Pill ok={channels.alerts}>Alertas {channels.alerts ? "reais" : "simulados"}</Pill>
+            <Pill ok={channels.whisper}>Transcrição {channels.whisper ? "Whisper" : "só Gemini"}</Pill>
+            <Pill ok={channels.voice}>Voz {channels.voice ? "ElevenLabs" : "desligada"}</Pill>
           </div>
           {channels.telegramBot && (
             <p className="mt-2 text-muted">
