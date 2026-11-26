@@ -1,11 +1,26 @@
 import { CATEGORY_LABELS, type Classification } from "./classify";
 import { FAQ } from "./faq";
 
-/** The side effects a message can have, in the order they run. */
-export const STEPS = ["reply", "card", "alert"] as const;
+/**
+ * The side effects a message can have, in the order they run. "voice" only
+ * runs for voice messages: the same reply, spoken, after the text is sent.
+ */
+export const STEPS = ["reply", "voice", "card", "alert"] as const;
 export type Step = (typeof STEPS)[number];
 
-export type Resolution = "auto_answered" | "to_team" | "urgent";
+/** "unclear": a voice note with no speech the transcriber could find. */
+export type Resolution = "auto_answered" | "to_team" | "urgent" | "unclear";
+
+/** The text a voice message gets when nothing in it could be understood. */
+export const UNCLEAR_REPLY = "Não consegui entender o seu áudio. Pode mandar de novo, num lugar mais silencioso, ou escrever a mensagem?";
+
+/** Voice messages are answered in voice too, right after the text. */
+export function withVoice(plan: Plan, kind: "text" | "voice"): Plan {
+  if (kind !== "voice") return plan;
+  const steps = [...plan.steps];
+  steps.splice(steps.indexOf("reply") + 1, 0, "voice");
+  return { ...plan, steps };
+}
 
 export interface Plan {
   resolution: Resolution;

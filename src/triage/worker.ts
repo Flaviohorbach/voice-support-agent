@@ -1,8 +1,10 @@
 import type { Board, Messenger } from "../lib/channels";
 import type { MessageRow, Repository } from "../lib/db";
 import { errorMessage, isPermanent, PermanentError, TransientError } from "../lib/errors";
+import { forSpeech, type Speaker } from "../voice/speak";
+import type { Transcriber } from "../voice/transcribe";
 import { applySafetyNet, CATEGORY_LABELS, classifyWithKeywords, type Classification, type ClassifyResult } from "./classify";
-import { planFor, protocolOf, type Plan, type Step } from "./route";
+import { planFor, protocolOf, UNCLEAR_REPLY, withVoice, type Plan, type Step } from "./route";
 
 export interface WorkerDeps {
   repo: Repository;
@@ -13,6 +15,12 @@ export interface WorkerDeps {
   telegram: Messenger;
   trello: Board;
   opsChatId?: string;
+  /** Speech to text for voice messages. */
+  transcribe?: Transcriber;
+  /** Text to speech for the answer. Without it, voice messages get text only. */
+  speak?: Speaker | null;
+  /** Spoken answers per day: the free text-to-speech quota is 10,000 characters a month. */
+  dailyVoiceLimit?: number;
 }
 
 /** After the last one, the message goes to the failure queue for a person. */
@@ -44,8 +52,56 @@ async function classifyMessage(deps: WorkerDeps, text: string): Promise<StoredCl
   return { ...result, classification, forcedUrgent };
 }
 
+/** The customer's recording: saved by the panel, or still on Telegram's servers. */
+async function inputAudio(deps: WorkerDeps, message: MessageRow): Promise<{ bytes: Uint8Array; mime: string }> {
+  const stored = await deps.repo.audio(message.id, "input");
+  if (stored) return stored;
+  if (message.audio_ref && deps.telegram.download) return deps.telegram.download(message.audio_ref);
+  throw new PermanentError("O áudio não está mais disponível");
+}
+
+/**
+ * Speech to text, once per message. The transcript replaces the empty text,
+ * and the recording is deleted right away: from here on, a voice message is
+ * a text message and goes through the same triage.
+ */
+async function transcribeMessage(deps: WorkerDeps, message: MessageRow): Promise<string> {
+  if (!deps.transcribe) throw new PermanentError("Transcrição não configurada");
+  const audio = await inputAudio(deps, message);
+  const transcript = await deps.transcribe(audio.bytes, audio.mime);
+  const text = transcript.text.slice(0, 600);
+  await deps.repo.saveTranscript(message.id, text);
+  await deps.repo.saveStep(message.id, "transcribe", { provider: transcript.provider, fallbackReason: transcript.fallbackReason ?? null, characters: text.length });
+  await deps.repo.deleteAudio(message.id, "input");
+  const by = transcript.provider === "whisper" ? "pelo Whisper" : `pelo Gemini${transcript.fallbackReason ? ` (Whisper falhou: ${transcript.fallbackReason})` : ""}`;
+  await deps.repo.event(message.id, "step", text ? `Áudio transcrito ${by}. A gravação foi apagada` : `Nenhuma fala reconhecida ${by}. A gravação foi apagada`);
+  return text;
+}
+
+/**
+ * The spoken answer. Never fails the message: the customer already has the
+ * text, so a voice problem is recorded and the triage goes on.
+ */
+async function speakReply(deps: WorkerDeps, message: MessageRow, reply: string): Promise<Record<string, unknown>> {
+  if (!deps.speak) return { sent: false, reason: "voz não configurada" };
+  if ((await deps.repo.voiceRepliesToday()) >= (deps.dailyVoiceLimit ?? 20)) return { sent: false, reason: "limite diário de respostas em voz" };
+  try {
+    const speech = await deps.speak(forSpeech(reply));
+    await deps.repo.saveAudio(message.id, "reply", speech.mime, speech.bytes);
+    let channel = "web";
+    if (message.source === "telegram" && message.chat_id && deps.telegram.sendVoice) {
+      channel = (await deps.telegram.sendVoice(message.chat_id, speech)).simulated ? "simulated" : "telegram";
+    }
+    return { sent: true, channel, characters: speech.characters };
+  } catch (error) {
+    return { sent: false, reason: errorMessage(error).slice(0, 160) };
+  }
+}
+
 async function runStep(deps: WorkerDeps, message: MessageRow, plan: Plan, step: Step, done: Map<string, Record<string, unknown>>): Promise<Record<string, unknown>> {
   switch (step) {
+    case "voice":
+      return speakReply(deps, message, plan.reply);
     case "reply": {
       if (message.source !== "telegram" || !message.chat_id) return { channel: "web", text: plan.reply };
       const sent = await deps.telegram.send(message.chat_id, plan.reply);
@@ -75,7 +131,19 @@ async function runStep(deps: WorkerDeps, message: MessageRow, plan: Plan, step: 
   }
 }
 
-const STEP_LABELS: Record<Step, string> = { reply: "Resposta ao cliente", card: "Card no Trello", alert: "Alerta da equipe no Telegram" };
+const STEP_LABELS: Record<Step, string> = {
+  reply: "Resposta ao cliente",
+  voice: "Resposta em voz",
+  card: "Card no Trello",
+  alert: "Alerta da equipe no Telegram",
+};
+
+function stepNote(result: Record<string, unknown>): string {
+  if (result.sent === false) return ` (não enviada: ${result.reason}; o cliente ficou com o texto)`;
+  if (result.simulated || result.channel === "simulated") return " (simulado: canal não configurado)";
+  if (result.reused) return " (já existia: nada foi duplicado)";
+  return "";
+}
 
 /**
  * Runs what is left for one message. Every finished step is recorded, so a
@@ -86,23 +154,36 @@ export async function processMessage(deps: WorkerDeps, message: MessageRow): Pro
   const { repo } = deps;
   const done = await repo.steps(message.id);
 
+  let text = message.text;
+  if (message.kind === "voice" && !done.has("transcribe")) text = await transcribeMessage(deps, message);
+
+  if (message.kind === "voice" && text.trim() === "") {
+    if (!done.has("reply")) {
+      const result = await runStep(deps, message, { resolution: "unclear", steps: ["reply"], reply: UNCLEAR_REPLY, card: null }, "reply", done);
+      await repo.saveStep(message.id, "reply", result);
+      await repo.event(message.id, "step", `Pedido para repetir o áudio${stepNote(result)}`);
+    }
+    await repo.finish(message.id, "unclear");
+    await repo.event(message.id, "done", "Sem fala reconhecível: cliente convidado a repetir");
+    return "unclear";
+  }
+
   let stored = done.get("classify") as unknown as StoredClassification | undefined;
   if (!stored) {
-    stored = await classifyMessage(deps, message.text);
+    stored = await classifyMessage(deps, text);
     await repo.saveStep(message.id, "classify", stored as unknown as Record<string, unknown>);
     await repo.saveClassification(message.id, { category: stored.classification.category, urgent: stored.classification.urgent, method: stored.method });
     const how = stored.method === "model" ? "pelo modelo" : `por palavras-chave: ${stored.fallbackReason}`;
     await repo.event(message.id, "step", `Classificada como ${CATEGORY_LABELS[stored.classification.category]}${stored.classification.urgent ? ", urgente" : ""} ${how}${stored.forcedUrgent ? ". Marcada urgente por regra em código" : ""}`);
   }
 
-  const plan = planFor(stored.classification, message.id);
+  const plan = withVoice(planFor(stored.classification, message.id), message.kind);
   for (const step of plan.steps) {
     if (done.has(step)) continue;
-    const result = await runStep(deps, message, plan, step, done);
+    const result = await runStep(deps, { ...message, text }, plan, step, done);
     await repo.saveStep(message.id, step, result);
     done.set(step, result);
-    const note = result.simulated || result.channel === "simulated" ? " (simulado: canal não configurado)" : result.reused ? " (já existia: nada foi duplicado)" : "";
-    await repo.event(message.id, "step", `${STEP_LABELS[step]}: feito${note}`);
+    await repo.event(message.id, "step", `${STEP_LABELS[step]}: ${result.sent === false ? "pulada" : "feito"}${stepNote(result)}`);
   }
   await repo.finish(message.id, plan.resolution);
   await repo.event(message.id, "done", plan.resolution === "auto_answered" ? "Resolvida automaticamente" : plan.resolution === "urgent" ? "Encaminhada como urgente" : "Encaminhada para a equipe");

@@ -8,7 +8,16 @@ export interface SendResult {
 export interface Messenger {
   readonly configured: boolean;
   send(chatId: string, text: string): Promise<SendResult>;
+  /** Fetches a voice note the customer sent, by Telegram's file_id. */
+  download?(fileId: string): Promise<{ bytes: Uint8Array; mime: string }>;
+  /** Sends a voice note (MP3 or OGG/Opus). */
+  sendVoice?(chatId: string, audio: { bytes: Uint8Array; mime: string }): Promise<SendResult>;
 }
+
+/** Voice notes longer than this are refused before anything is downloaded. */
+export const MAX_VOICE_SECONDS = 60;
+/** Telegram bots can download files up to 20 MB; a minute of Opus is about 100 KB. */
+const MAX_VOICE_BYTES = 2 * 1024 * 1024;
 
 export interface CardResult {
   simulated: boolean;
@@ -52,6 +61,31 @@ export function createTelegram(token: string | undefined): Messenger {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ chat_id: chatId, text }),
       });
+      return { simulated: false };
+    },
+    async download(fileId) {
+      const file = (await call("Telegram", `https://api.telegram.org/bot${token}/getFile`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ file_id: fileId }),
+      })) as { result?: { file_path?: string; file_size?: number } };
+      const path = file.result?.file_path;
+      if (!path) throw new PermanentError("Telegram não devolveu o caminho do áudio");
+      if ((file.result?.file_size ?? 0) > MAX_VOICE_BYTES) throw new PermanentError("Áudio grande demais");
+      let response: Response;
+      try {
+        response = await fetch(`https://api.telegram.org/file/bot${token}/${path}`, { signal: AbortSignal.timeout(TIMEOUT_MS) });
+      } catch (error) {
+        throw new TransientError(`Telegram não entregou o áudio: ${(error as Error).message}`);
+      }
+      if (!response.ok) throw httpError("Telegram", response.status, "download do áudio");
+      return { bytes: new Uint8Array(await response.arrayBuffer()), mime: "audio/ogg" };
+    },
+    async sendVoice(chatId, audio) {
+      const form = new FormData();
+      form.append("chat_id", chatId);
+      form.append("voice", new Blob([Buffer.from(audio.bytes)], { type: audio.mime }), audio.mime === "audio/mpeg" ? "resposta.mp3" : "resposta.ogg");
+      await call("Telegram", `https://api.telegram.org/bot${token}/sendVoice`, { method: "POST", body: form });
       return { simulated: false };
     },
   };

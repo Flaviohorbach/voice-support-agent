@@ -21,7 +21,18 @@ CREATE TABLE IF NOT EXISTS messages (
   resolution text,
   created_at timestamptz NOT NULL DEFAULT now(),
   finished_at timestamptz,
+  kind text NOT NULL DEFAULT 'text',
+  audio_ref text,
+  audio_seconds integer,
   UNIQUE (source, external_id)
+);
+CREATE TABLE IF NOT EXISTS audio (
+  message_id text NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+  role text NOT NULL,
+  mime text NOT NULL,
+  bytes bytea NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (message_id, role)
 );
 CREATE INDEX IF NOT EXISTS messages_due ON messages (status, next_attempt_at);
 CREATE TABLE IF NOT EXISTS steps (
@@ -41,6 +52,10 @@ CREATE TABLE IF NOT EXISTS events (
 `;
 
 export type Source = "web" | "telegram";
+/** A voice message starts with empty text; the transcript fills it. */
+export type Kind = "text" | "voice";
+/** "input": the customer's recording, kept only until it is transcribed. "reply": the synthetic voice answer. */
+export type AudioRole = "input" | "reply";
 export type Status = "queued" | "processing" | "retry" | "done" | "dead";
 export type Simulate = "transient" | "permanent";
 export type EventKind = "received" | "attempt" | "step" | "retry_scheduled" | "dead" | "done" | "requeued";
@@ -62,6 +77,10 @@ export interface MessageRow {
   resolution: string | null;
   created_at: Date;
   finished_at: Date | null;
+  kind: Kind;
+  /** Telegram's file_id for a voice note: the audio is fetched when the worker needs it. */
+  audio_ref: string | null;
+  audio_seconds: number | null;
 }
 
 export interface StepRow {
@@ -82,15 +101,55 @@ export const LOCK_SECONDS = 120;
 export function createRepository(db: Db) {
   const repo = {
     /** Returns null for a message already received: Telegram redelivers when it does not get a 200 in time. */
-    async insert(m: { id: string; source: Source; externalId: string; chatId: string | null; text: string; simulate: Simulate | null }): Promise<string | null> {
+    async insert(m: {
+      id: string;
+      source: Source;
+      externalId: string;
+      chatId: string | null;
+      text: string;
+      simulate: Simulate | null;
+      voice?: { ref?: string; seconds: number; bytes?: Uint8Array; mime?: string };
+    }): Promise<string | null> {
       const rows = await db.query<{ id: string }>(
-        `INSERT INTO messages (id, source, external_id, chat_id, text, simulate) VALUES ($1, $2, $3, $4, $5, $6)
+        `INSERT INTO messages (id, source, external_id, chat_id, text, simulate, kind, audio_ref, audio_seconds) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
          ON CONFLICT (source, external_id) DO NOTHING RETURNING id`,
-        [m.id, m.source, m.externalId, m.chatId, m.text, m.simulate],
+        [m.id, m.source, m.externalId, m.chatId, m.text, m.simulate, m.voice ? "voice" : "text", m.voice?.ref ?? null, m.voice?.seconds ?? null],
       );
       if (rows.length === 0) return null;
-      await repo.event(m.id, "received", m.source === "telegram" ? "Mensagem recebida pelo Telegram" : "Mensagem recebida pelo formulário");
+      if (m.voice?.bytes) await repo.saveAudio(m.id, "input", m.voice.mime ?? "application/octet-stream", m.voice.bytes);
+      const what = m.voice ? `Áudio de ${m.voice.seconds} s recebido` : "Mensagem recebida";
+      await repo.event(m.id, "received", `${what} ${m.source === "telegram" ? "pelo Telegram" : "pelo painel"}`);
       return m.id;
+    },
+
+    async saveAudio(id: string, role: AudioRole, mime: string, bytes: Uint8Array) {
+      await db.query(
+        "INSERT INTO audio (message_id, role, mime, bytes) VALUES ($1, $2, $3, $4) ON CONFLICT (message_id, role) DO UPDATE SET mime = $3, bytes = $4",
+        // A Buffer is a Uint8Array both drivers write as bytea.
+        [id, role, mime, Buffer.from(bytes)],
+      );
+    },
+
+    async audio(id: string, role: AudioRole): Promise<{ mime: string; bytes: Uint8Array } | null> {
+      const [row] = await db.query<{ mime: string; bytes: Uint8Array }>("SELECT mime, bytes FROM audio WHERE message_id = $1 AND role = $2", [id, role]);
+      return row ? { mime: row.mime, bytes: new Uint8Array(row.bytes) } : null;
+    },
+
+    /** A customer's voice is personal data (LGPD): it is deleted as soon as the transcript exists. */
+    async deleteAudio(id: string, role: AudioRole) {
+      await db.query("DELETE FROM audio WHERE message_id = $1 AND role = $2", [id, role]);
+    },
+
+    async saveTranscript(id: string, text: string) {
+      await db.query("UPDATE messages SET text = $2 WHERE id = $1", [id, text]);
+    },
+
+    /** Voice answers in the last day: the free text-to-speech quota is monthly and small. */
+    async voiceRepliesToday(): Promise<number> {
+      const [row] = await db.query<{ n: string | number }>(
+        "SELECT count(*) AS n FROM steps WHERE step = 'voice' AND result->>'sent' = 'true' AND created_at > now() - interval '1 day'",
+      );
+      return Number(row!.n);
     },
 
     /**

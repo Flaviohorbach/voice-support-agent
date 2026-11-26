@@ -4,6 +4,8 @@ import { drain, type WorkerDeps } from "../triage/worker";
 import { createTelegram, createTrello } from "./channels";
 import { createPglite, createPostgres, createRepository, findDatabaseUrl, type Repository } from "./db";
 import { createShopModel } from "./model";
+import { createElevenLabs } from "../voice/speak";
+import { chainTranscribers, createGeminiTranscriber, createWhisper } from "../voice/transcribe";
 
 // On globalThis so a hot reload in development keeps the same database.
 const holder = globalThis as unknown as { triageRepo?: Promise<Repository> };
@@ -35,6 +37,9 @@ export async function workerDeps(): Promise<WorkerDeps> {
     telegram: telegram(),
     trello: createTrello({ key: process.env.TRELLO_API_KEY, token: process.env.TRELLO_TOKEN, listId: process.env.TRELLO_LIST_ID }),
     opsChatId: process.env.TELEGRAM_OPS_CHAT_ID || undefined,
+    transcribe: chainTranscribers(createWhisper(process.env.GROQ_API_KEY), createGeminiTranscriber(process.env.GEMINI_API_KEY ? model : null)),
+    speak: createElevenLabs({ apiKey: process.env.ELEVENLABS_API_KEY, voiceId: process.env.ELEVENLABS_VOICE_ID || undefined }),
+    dailyVoiceLimit: Number(process.env.DAILY_VOICE_LIMIT ?? 20),
   };
 }
 

@@ -45,6 +45,8 @@ export async function GET() {
     method: m.method,
     resolution: m.resolution,
     createdAt: m.created_at,
+    kind: m.kind,
+    audioSeconds: m.audio_seconds,
   }));
   return Response.json({ metrics, messages }, { headers: { "cache-control": "no-store" } });
 }

@@ -17,6 +17,8 @@ export async function GET(_request: Request, { params }: { params: Promise<{ id:
       resolution: message.resolution,
       simulate: message.simulate,
       createdAt: message.created_at,
+      kind: message.kind,
+      audioSeconds: message.audio_seconds,
       steps: steps.map((s) => ({ step: s.step, result: s.result, at: s.created_at })),
       events: events.map((e) => ({ kind: e.kind, detail: e.detail, at: e.created_at })),
     },

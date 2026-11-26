@@ -1,5 +1,6 @@
 import { randomUUID, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
+import { MAX_VOICE_SECONDS } from "@/lib/channels";
 import { createRateLimiter } from "@/lib/rate-limit";
 import { DAILY_MESSAGE_LIMIT, drainAfterResponse, getRepo, telegram } from "@/lib/runtime";
 
@@ -7,12 +8,18 @@ const perChat = createRateLimiter({ limit: 5, windowMs: 10 * 60_000 });
 
 const UpdateSchema = z.object({
   update_id: z.number(),
-  message: z.object({ chat: z.object({ id: z.number() }), text: z.string().optional() }).optional(),
+  message: z
+    .object({
+      chat: z.object({ id: z.number() }),
+      text: z.string().optional(),
+      voice: z.object({ file_id: z.string(), duration: z.number() }).optional(),
+    })
+    .optional(),
 });
 
-const WELCOME = `Este é o bot de demonstração de uma loja fictícia. Escreva como se fosse um cliente: uma dúvida, um atraso, uma troca ou uma reclamação.
+const WELCOME = `Este é o bot de demonstração de uma loja fictícia. Escreva ou mande um áudio como se fosse um cliente: uma dúvida, um atraso, uma troca ou uma reclamação. Áudios são respondidos em texto e em voz.
 
-Sua mensagem aparece no painel público do projeto e é apagada em 7 dias. Não escreva dados pessoais.`;
+O texto (ou a transcrição do áudio) aparece no painel público do projeto e é apagado em 7 dias. A gravação é apagada assim que é transcrita. Não fale nem escreva dados pessoais.`;
 
 /** Telegram signs nothing; the secret set with the webhook is how a request proves it came from Telegram. */
 function fromTelegram(request: Request): boolean {
@@ -39,8 +46,13 @@ export async function POST(request: Request) {
   const bot = telegram();
   const reply = (body: string) => bot.send(chatId, body).catch((error) => console.warn("telegram reply failed:", error.message));
 
-  if (text === "") {
-    await reply("Por enquanto eu só leio texto.");
+  const voice = message.voice;
+  if (text === "" && !voice) {
+    await reply("Eu entendo texto e áudio. Fotos, figurinhas e arquivos ainda não.");
+    return new Response("ok");
+  }
+  if (voice && voice.duration > MAX_VOICE_SECONDS) {
+    await reply(`Esse áudio tem ${voice.duration} s. Mande um de até ${MAX_VOICE_SECONDS} s, ou escreva a mensagem.`);
     return new Response("ok");
   }
   if (text.startsWith("/start") || text.startsWith("/help")) {
@@ -58,7 +70,17 @@ export async function POST(request: Request) {
     return new Response("ok");
   }
   await repo.purgeOld();
-  await repo.insert({ id: randomUUID(), source: "telegram", externalId: String(update.data.update_id), chatId, text: text.slice(0, 600), simulate: null });
+  // A voice note is queued with its file_id only: downloading and transcribing
+  // happen in the worker, so Telegram gets its 200 at once.
+  await repo.insert({
+    id: randomUUID(),
+    source: "telegram",
+    externalId: String(update.data.update_id),
+    chatId,
+    text: voice ? "" : text.slice(0, 600),
+    simulate: null,
+    voice: voice ? { ref: voice.file_id, seconds: voice.duration } : undefined,
+  });
   drainAfterResponse();
   return new Response("ok");
 }
