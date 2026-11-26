@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { Metrics } from "@/lib/db";
 import { SCENARIOS } from "@/lib/scenarios";
+import { VoiceRecorder } from "./voice-recorder";
 
 interface Channels {
   telegramBot: string | null;
@@ -24,6 +25,8 @@ interface MessageSummary {
   method: string | null;
   resolution: string | null;
   createdAt: string;
+  kind: "text" | "voice";
+  audioSeconds: number | null;
 }
 
 interface Detail extends Omit<MessageSummary, "category" | "urgent" | "method"> {
@@ -42,6 +45,7 @@ function statusOf(m: Pick<MessageSummary, "status" | "resolution" | "nextAttempt
   if (m.status === "dead") return { label: "Fila de falhas", tone: "border-danger text-danger" };
   if (m.resolution === "auto_answered") return { label: "Resolvida sozinha", tone: "border-ok text-ok" };
   if (m.resolution === "urgent") return { label: "Urgente, com a equipe", tone: "border-danger text-danger" };
+  if (m.resolution === "unclear") return { label: "Áudio sem fala: pediu para repetir", tone: "border-warn text-warn" };
   return { label: "Com a equipe", tone: "border-ok text-ok" };
 }
 
@@ -206,6 +210,7 @@ export function TriageDesk({ channels }: { channels: Channels }) {
             </p>
           )}
         </form>
+        <VoiceRecorder onSent={select} />
         <div className="mt-5 rounded-xl border border-line bg-surface p-3 text-sm">
           <p className="font-medium">Canais</p>
           <div className="mt-2 flex flex-wrap gap-1.5">
@@ -262,9 +267,10 @@ export function TriageDesk({ channels }: { channels: Channels }) {
                         <span className={`rounded-full border px-2 py-0.5 text-xs ${status.tone}`}>{status.label}</span>
                         {m.category && <span className="text-xs text-muted">{CATEGORY[m.category] ?? m.category}</span>}
                         {m.method === "keywords" && <span className="text-xs text-warn">sem modelo</span>}
-                        <span className="ml-auto text-xs text-muted">{m.source === "telegram" ? "Telegram" : "Formulário"}</span>
+                        {m.kind === "voice" && <span className="text-xs text-accent">áudio {m.audioSeconds} s</span>}
+                        <span className="ml-auto text-xs text-muted">{m.source === "telegram" ? "Telegram" : "Painel"}</span>
                       </span>
-                      <span className="mt-1 line-clamp-2 block break-words">{m.text}</span>
+                      <span className="mt-1 line-clamp-2 block break-words">{m.text || <em className="text-muted">{PENDING.has(m.status) ? "Transcrevendo…" : "Sem fala reconhecível"}</em>}</span>
                     </button>
                   </li>
                 );
@@ -278,7 +284,12 @@ export function TriageDesk({ channels }: { channels: Channels }) {
             {selected && !detail && <p className="mt-2 text-sm text-muted">Carregando…</p>}
             {detail && (
               <div className="mt-2 rounded-xl border border-line bg-surface p-3 text-sm">
-                <p className="break-words">“{detail.text}”</p>
+                {detail.kind === "voice" && (
+                  <p className="text-xs text-muted">
+                    Áudio de {detail.audioSeconds} s{detail.steps.find((s) => s.step === "transcribe") ? `, transcrito pelo ${detail.steps.find((s) => s.step === "transcribe")!.result.provider === "whisper" ? "Whisper" : "Gemini"}` : ""}
+                  </p>
+                )}
+                <p className="break-words">{detail.text ? `“${detail.text}”` : <em className="text-muted">{PENDING.has(detail.status) ? "Transcrevendo…" : "Sem fala reconhecível"}</em>}</p>
                 <ol className="mt-3 space-y-2 border-l border-line pl-3">
                   {detail.events.map((e, i) => (
                     <li key={i} className={e.kind === "dead" ? "text-danger" : e.kind === "retry_scheduled" ? "text-warn" : ""}>
@@ -289,8 +300,20 @@ export function TriageDesk({ channels }: { channels: Channels }) {
                   {PENDING.has(detail.status) && <li className="text-muted">{statusOf(detail).label}…</li>}
                 </ol>
                 {detail.steps
-                  .filter((s) => s.step !== "classify")
-                  .map((s) => (
+                  .filter((s) => s.step !== "classify" && s.step !== "transcribe")
+                  .map((s) =>
+                    s.step === "voice" ? (
+                      <div key={s.step} className="mt-3 rounded-lg bg-surface-2 p-2.5">
+                        <p className="text-xs font-medium text-muted">
+                          Resposta em voz{s.result.sent === true ? (s.result.channel === "telegram" ? " · enviada no Telegram" : "") : " · não enviada"}
+                        </p>
+                        {s.result.sent === true ? (
+                          <audio controls preload="none" src={`/api/messages/${detail.id}/voice`} className="mt-1 w-full" aria-label="Ouvir a resposta em voz" />
+                        ) : (
+                          <p className="mt-1 text-muted">{String(s.result.reason)}. O cliente recebeu a resposta em texto.</p>
+                        )}
+                      </div>
+                    ) : (
                     <div key={s.step} className="mt-3 rounded-lg bg-surface-2 p-2.5">
                       <p className="text-xs font-medium text-muted">
                         {s.step === "reply" ? (s.result.channel === "web" ? "Resposta ao cliente (mostrada aqui)" : "Resposta enviada no Telegram") : s.step === "card" ? "Card no Trello" : "Alerta para a equipe"}
@@ -299,7 +322,8 @@ export function TriageDesk({ channels }: { channels: Channels }) {
                       {typeof s.result.text === "string" && <p className="mt-1 whitespace-pre-line break-words">{s.result.text}</p>}
                       {s.step === "card" && typeof s.result.url === "string" && <p className="mt-1 text-muted">Card criado no quadro privado da equipe.</p>}
                     </div>
-                  ))}
+                    ),
+                  )}
                 {detail.steps.some((s) => s.step === "classify") && <ClassifyBox result={detail.steps.find((s) => s.step === "classify")!.result} />}
                 {detail.status === "dead" && (
                   <button type="button" onClick={() => requeue(detail.id)} className="mt-3 rounded-lg border border-accent px-3 py-1.5 text-accent hover:bg-accent-soft">
