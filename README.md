@@ -4,7 +4,17 @@
 
 Built on the [support triage workflow](https://github.com/Flaviohorbach/support-triage-workflow) (project 9 of a 12-project AI engineering track), whose queue, retries and failure queue it keeps. The interface is in Portuguese. The store is fictional.
 
-**[Live demo](PRODUCTION_URL)** · Telegram bot: [@BOT_USERNAME](https://t.me/BOT_USERNAME)
+**[Live demo](https://atendimento-voz-demo.vercel.app)** · Telegram bot: [@AtendimentoVozDemo_bot](https://t.me/AtendimentoVozDemo_bot): send it a voice note.
+
+A real 9-second complaint in production, from the panel's timeline:
+
+| Step | After the voice note arrived |
+| --- | --- |
+| Transcribed by Whisper, recording deleted | 1.2 s |
+| Labeled "serious complaint, urgent" | 1.9 s |
+| Text reply on Telegram | **2.2 s** |
+| Spoken reply on Telegram (12 s of audio) | 3.8 s |
+| Trello card on top, team alerted | 4.5 s |
 
 ## How a voice note flows
 
