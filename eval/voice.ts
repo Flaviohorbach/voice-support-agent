@@ -55,6 +55,8 @@ for (const c of cases) {
     }
     writeFileSync(RESULTS, JSON.stringify({ set, runs: saved }, null, 2) + "\n");
     process.stdout.write(".");
+    // Groq's free tier allows 20 transcriptions a minute.
+    if (name === "whisper") await new Promise((resolve) => setTimeout(resolve, 3_100));
   }
 }
 

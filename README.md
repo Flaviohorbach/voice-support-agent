@@ -34,12 +34,16 @@ The 30 labeled messages from project 9, read aloud ([script](scripts/voice-clips
 
 | Transcriber | Word error rate | Exact transcripts | Same triage | Median time |
 | --- | --- | --- | --- | --- |
+| Whisper (Groq) | 3.9% | 24 of 30 | 29 of 30 | **0.4 s** |
 | Gemini | 3.3% | 22 of 30 | **30 of 30** | 3.1 s |
-| Whisper (Groq) | WHISPER_RESULT | | | |
+
+Whisper is the first choice for speed: seven times faster, and close enough in accuracy. Gemini stays as the backup.
 
 **What the numbers hide:**
 
 - **Most "errors" are spoken forms.** "pra" came back as "para" and "5" as "cinco"; the message written with typos came back as it was spoken. The metric counts them, the triage does not care, and they stay in the score rather than being normalized away.
+- **Speech has no question marks.** The one triage Whisper changed was "Esse fone tem cancelamento de ruído?", which came back with a period: the synthetic voice does not raise its pitch at the end. The model still reads it as a question, but the keyword fallback looks for "?", so it labeled it "outro". It still reached the team, but a fallback built for text is weaker on speech.
+- **The free tier allows 20 transcriptions a minute** on Groq. The evaluation paces itself; in the app, a 429 is a queue retry, and Gemini covers it meanwhile.
 - **A synthetic voice is the easy case.** These clips are a clean Windows voice, with no noise or accent. Real recordings go in `eval/audio/real/` and are scored the same way (`npm run eval:voice -- --set=real`).
 - **One clip failed** on the first run because Gemini was overloaded; the run is resumable and the retry passed. In the app, the same failure becomes a queue retry.
 
