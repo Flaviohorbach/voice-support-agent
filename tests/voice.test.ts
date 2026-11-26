@@ -205,3 +205,17 @@ describe("transcription chain", () => {
     await expect(createWhisper("key", status(429))!(OGG, "audio/ogg")).rejects.toBeInstanceOf(TransientError);
   });
 });
+
+describe("word error rate", () => {
+  it("ignores case, accents and punctuation", async () => {
+    const { wordErrorRate } = await import("../src/voice/wer");
+    expect(wordErrorRate("Vocês aceitam Pix?", "voces aceitam pix")).toBe(0);
+  });
+
+  it("counts substitutions, deletions and insertions against the reference length", async () => {
+    const { wordErrorRate } = await import("../src/voice/wer");
+    expect(wordErrorRate("quero trocar o tênis", "quero trocar tênis")).toBe(0.25);
+    expect(wordErrorRate("quero trocar o tênis", "quero trocar o tênis azul")).toBe(0.25);
+    expect(wordErrorRate("quero trocar o tênis", "quero voltar o tênis")).toBe(0.25);
+  });
+});
